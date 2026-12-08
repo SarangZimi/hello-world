@@ -1,0 +1,103 @@
+name: Build, test and deploy to S3
+
+# Runs on every push to main, and on pull requests (build and test only, no upload).
+# You can also start it by hand from the Actions tab.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Only one deploy at a time; a newer push cancels an older run that is still going.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Lint, test and build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Save build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          retention-days: 7
+
+  deploy:
+    name: Upload to S3
+    needs: build-and-test          # runs only if lint, tests and build all passed
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write              # lets GitHub sign in to AWS with OIDC (no stored keys)
+      contents: read
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      S3_BUCKET: ${{ vars.S3_BUCKET }}
+      CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+    steps:
+      - name: Download build output
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Upload files to S3
+        run: |
+          # 1. New hashed files in assets/ first. Their names change on every build,
+          #    so browsers may cache them for a year.
+          aws s3 sync dist/assets "s3://$S3_BUCKET/assets" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          # 2. Then index.html and the other files, which must always be fetched fresh
+          aws s3 sync dist "s3://$S3_BUCKET" --delete \
+            --exclude "assets/*" \
+            --cache-control "no-cache"
+
+          # 3. Last, remove asset files from older builds. Doing this after step 2
+          #    means visitors never get an index.html that points at a deleted file.
+          aws s3 sync dist/assets "s3://$S3_BUCKET/assets" --delete
+
+      - name: Clear CloudFront cache (optional)
+        if: env.CLOUDFRONT_DISTRIBUTION_ID != ''
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --paths "/*"
+
+      - name: Summary
+        run: |
+          echo "### Deployed to s3://$S3_BUCKET" >> "$GITHUB_STEP_SUMMARY"
+          echo "Commit: \`${GITHUB_SHA::7}\`" >> "$GITHUB_STEP_SUMMARY"
