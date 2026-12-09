@@ -68,6 +68,27 @@ jobs:
           name: dist
           path: dist
 
+      # TEMPORARY: shows what GitHub sends to AWS, to compare with the role's trust policy.
+      # It prints only the token's claims, never the token itself. Remove once deploys work.
+      - name: Debug OIDC claims and role ARN
+        env:
+          ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: |
+          TOKEN=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r '.value')
+          PAYLOAD=$(echo "$TOKEN" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#PAYLOAD} % 4 )) -ne 0 ]; do PAYLOAD="$PAYLOAD="; done
+
+          echo "=== Token claims GitHub sends to AWS ==="
+          echo "$PAYLOAD" | base64 -d | jq '{iss, aud, sub, repository, ref, event_name}'
+
+          echo "=== AWS_ROLE_ARN secret ==="
+          echo "Length:          ${#ROLE_ARN}"
+          echo "Account:         $(echo "$ROLE_ARN" | cut -d: -f5)"
+          echo "Resource:        $(echo "$ROLE_ARN" | cut -d: -f6)"
+          if [[ "$ROLE_ARN" =~ [[:space:]] ]]; then echo "WARNING: the secret contains spaces or line breaks"; fi
+          if [[ "$ROLE_ARN" != arn:aws:iam::*:role/* ]]; then echo "WARNING: this is not a role ARN"; fi
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
